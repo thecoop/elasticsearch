@@ -11,6 +11,7 @@ package org.elasticsearch.upgrades;
 
 import com.carrotsearch.randomizedtesting.annotations.Name;
 
+import org.apache.http.util.EntityUtils;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -503,7 +504,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
         response = search(searchRequest);
         assertThat(extractValue(response, "hits.total.value"), equalTo(2));
         hits = extractValue(response, "hits.hits");
-        assertThat(hits.get(0).get("_id"), equalTo("0"));
+        assertKnnTopHitIsDoc0(QUANTIZED_INDEX_NAME, hits);
         assertThat((double) hits.get(0).get("_score"), closeTo(1.0, 0.005));
     }
 
@@ -576,7 +577,7 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
         response = search(searchRequest);
         assertThat(extractValue(response, "hits.total.value"), equalTo(2));
         hits = extractValue(response, "hits.hits");
-        assertThat(hits.get(0).get("_id"), equalTo("0"));
+        assertKnnTopHitIsDoc0(FLAT_QUANTIZED_INDEX_NAME, hits);
         assertThat((double) hits.get(0).get("_score"), closeTo(1.0, 0.005));
     }
 
@@ -890,6 +891,39 @@ public class VectorSearchIT extends AbstractRollingUpgradeTestCase {
         final Response response = client().performRequest(request);
         assertOK(response);
         return responseAsMap(response);
+    }
+
+    /**
+     * Doc 0 intermittently scores far below 1.0 on Lucene 11 (https://github.com/elastic/elasticsearch/issues/163788).
+     * When that happens, record the score of every doc and the node and shard copy that served each search.
+     */
+    private static void assertKnnTopHitIsDoc0(String indexName, List<Map<String, Object>> hits) throws IOException {
+        if ("0".equals(hits.get(0).get("_id"))) {
+            return;
+        }
+        StringBuilder diagnostics = new StringBuilder("expected doc 0 as top knn hit, got ").append(hits);
+        for (int i = 0; i < 5; i++) {
+            Request debug = new Request("POST", "/" + indexName + "/_search");
+            debug.setJsonEntity("""
+                {
+                  "explain": true,
+                  "knn": {
+                    "field": "vector",
+                    "query_vector": [1, 1, 1],
+                    "k": 8,
+                    "num_candidates": 8
+                  }
+                }
+                """);
+            diagnostics.append("\nknn k=8 run ").append(i).append(": ").append(EntityUtils.toString(client().performRequest(debug).getEntity()));
+        }
+        diagnostics.append("\nshards:\n")
+            .append(EntityUtils.toString(client().performRequest(new Request("GET", "/_cat/shards/" + indexName + "?v")).getEntity()));
+        diagnostics.append("segments:\n")
+            .append(EntityUtils.toString(client().performRequest(new Request("GET", "/_cat/segments/" + indexName + "?v")).getEntity()));
+        diagnostics.append("nodes:\n")
+            .append(EntityUtils.toString(client().performRequest(new Request("GET", "/_cat/nodes?v&h=id,name,version")).getEntity()));
+        fail(diagnostics.toString());
     }
 
     @SuppressWarnings("unchecked")
